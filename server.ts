@@ -1,16 +1,42 @@
-import "dotenv/config";
-import express from "express";
-import type { Request, Response } from "express";
+import dotenv from "dotenv";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const GEMINI_MODEL = "gemini-4-hydrogen";
-const GEMINI_FALLBACK_MODEL = "gemini-3.1-flash-lite";
+// Robust multi-path dotenv loading (handles .env, .env.local, and Windows .env.txt)
+const envCandidates = [
+  path.resolve(__dirname, ".env"),
+  path.resolve(__dirname, ".env.local"),
+  path.resolve(__dirname, ".env.txt"),
+  path.resolve(process.cwd(), ".env"),
+  path.resolve(process.cwd(), ".env.local"),
+  path.resolve(process.cwd(), ".env.txt"),
+];
+
+for (const envPath of envCandidates) {
+  if (fs.existsSync(envPath)) {
+    dotenv.config({ path: envPath });
+  }
+}
+dotenv.config();
+
+import express from "express";
+import type { Request, Response } from "express";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+
+const CANDIDATE_MODELS = [
+  process.env.GEMINI_MODEL,
+  "gemini-3.6-flash",
+  "gemini-3.5-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-3.7-flash",
+  "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
+].filter((m): m is string => Boolean(m && m.trim()));
 
 const LANGUAGE_LABELS: Record<string, string> = {
   en: "English",
@@ -18,11 +44,19 @@ const LANGUAGE_LABELS: Record<string, string> = {
   hi: "Hindi (हिन्दी)",
 };
 
+function redactApiKey(str: string): string {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (apiKey && apiKey.length > 5) {
+    return str.split(apiKey).join("[REDACTED_API_KEY]");
+  }
+  return str;
+}
+
 function getGenAIClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
     throw new Error(
-      "GEMINI_API_KEY is not configured. Please check Settings > Secrets."
+      "GEMINI_API_KEY is not configured. Please set your GEMINI_API_KEY in the .env file."
     );
   }
   return new GoogleGenAI({
@@ -35,13 +69,34 @@ function getGenAIClient(): GoogleGenAI {
   });
 }
 
-function isRetryableError(err: unknown): boolean {
+function isQuotaError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return (
+    raw.includes("429") ||
+    raw.includes("RESOURCE_EXHAUSTED") ||
+    raw.includes("quota") ||
+    raw.includes("rate limit")
+  );
+}
+
+function isModelUnavailableError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return (
+    raw.includes("404") ||
+    raw.includes("NOT_FOUND") ||
+    raw.includes("not found") ||
+    raw.includes("Invalid model") ||
+    raw.includes("is not supported") ||
+    raw.includes("unsupported") ||
+    raw.includes("no longer available")
+  );
+}
+
+function isTransientServerError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err);
   return (
     raw.includes("503") ||
     raw.includes("UNAVAILABLE") ||
-    raw.includes("429") ||
-    raw.includes("RESOURCE_EXHAUSTED") ||
     raw.includes("overloaded") ||
     raw.includes("high demand")
   );
@@ -50,65 +105,125 @@ function isRetryableError(err: unknown): boolean {
 async function callWithFallback<T>(
   fn: (model: string) => Promise<T>
 ): Promise<T> {
-  const attempts = [GEMINI_MODEL, GEMINI_MODEL, GEMINI_FALLBACK_MODEL];
   let lastErr: unknown;
-  for (let i = 0; i < attempts.length; i++) {
-    try {
-      return await fn(attempts[i]);
-    } catch (err) {
-      lastErr = err;
-      if (i < attempts.length - 1 && isRetryableError(err)) {
-        await new Promise((resolve) => setTimeout(resolve, 600 * (i + 1)));
-        continue;
+  const MAX_503_RETRIES = 3;
+
+  for (let i = 0; i < CANDIDATE_MODELS.length; i++) {
+    const model = CANDIDATE_MODELS[i];
+
+    for (let attempt = 0; attempt <= MAX_503_RETRIES; attempt++) {
+      try {
+        return await fn(model);
+      } catch (err) {
+        lastErr = err;
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const safeMsg = redactApiKey(rawMsg);
+        console.warn(`[Gemini] Model '${model}' attempt ${attempt + 1} failed:`, safeMsg.slice(0, 120));
+
+        // 1. Quota error (429) -> Fast-fail immediately (do not cycle models)
+        if (isQuotaError(err)) {
+          console.warn("[Gemini] Quota limit encountered (429). Fast-failing immediately without cycling.");
+          throw err;
+        }
+
+        // 2. Model unavailable / unsupported (404) -> Move immediately to next model
+        if (isModelUnavailableError(err)) {
+          break;
+        }
+
+        // 3. Transient high-demand (503) -> Exponential backoff up to 3 retries
+        if (isTransientServerError(err)) {
+          if (attempt < MAX_503_RETRIES) {
+            const delayMs = 1000 * Math.pow(2, attempt); // 1s, 2s, 4s
+            console.warn(`[Gemini] 503 high demand on '${model}'. Backing off ${delayMs}ms (retry ${attempt + 1}/${MAX_503_RETRIES})...`);
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            continue;
+          } else {
+            console.warn(`[Gemini] Max 503 retries reached on '${model}'. Falling back to next candidate model...`);
+            break;
+          }
+        }
+
+        // Any other client or auth error (400, 403) -> Throw immediately
+        throw err;
       }
-      throw err;
     }
   }
   throw lastErr;
 }
 
+function parseGeminiJson<T = unknown>(rawText: string): T {
+  const trimmed = rawText.trim();
+  const cleaned = trimmed.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  return JSON.parse(cleaned) as T;
+}
+
 function getFriendlyError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes("GEMINI_API_KEY")) {
-    return { status: 500, message: raw };
-  }
-  if (
-    raw.includes("API_KEY_INVALID") ||
-    raw.includes("PERMISSION_DENIED") ||
-    raw.includes("403")
-  ) {
-    return {
-      status: 403,
-      message:
-        "Gemini API key was rejected. Please verify your API key in Settings > Secrets.",
-    };
-  }
-  if (raw.includes("503") || raw.includes("UNAVAILABLE") || raw.includes("high demand")) {
-    return {
-      status: 503,
-      message:
-        "Gemini is temporarily busy due to high demand. Please wait a few seconds and tap Try again.",
-    };
-  }
-  if (raw.includes("RESOURCE_EXHAUSTED") || raw.includes("429")) {
-    return {
-      status: 429,
-      message: "Too many requests right now. Please wait a moment and try again.",
-    };
-  }
-  // Extract clean message if raw is JSON-encoded ApiError
+  const safe = redactApiKey(raw);
+
+  // Extract nested error message if raw is JSON-encoded
+  let nestedMsg = "";
   try {
-    const parsed = JSON.parse(raw);
-    const nestedMsg = parsed?.error?.message;
-    if (typeof nestedMsg === "string" && nestedMsg.trim()) {
-      return { status: 500, message: nestedMsg.trim() };
+    const parsed = JSON.parse(safe);
+    if (typeof parsed?.error?.message === "string") {
+      nestedMsg = parsed.error.message.trim();
     }
   } catch {
     // Not JSON
   }
+
+  if (safe.includes("GEMINI_API_KEY")) {
+    return { status: 500, message: safe };
+  }
+
+  // 403: Forbidden / Invalid API key
+  if (
+    safe.includes("API_KEY_INVALID") ||
+    safe.includes("PERMISSION_DENIED") ||
+    safe.includes("403")
+  ) {
+    return {
+      status: 403,
+      message: "Gemini API key was rejected or unauthorized. Please verify your API key in the .env file.",
+    };
+  }
+
+  // 429: Rate Limit / Quota Exceeded
+  if (isQuotaError(err) || safe.includes("RESOURCE_EXHAUSTED") || safe.includes("429")) {
+    return {
+      status: 429,
+      message: "Gemini API quota or rate limit exceeded. Please wait a moment before trying again.",
+    };
+  }
+
+  // 503: High demand / Unavailable
+  if (isTransientServerError(err) || safe.includes("503") || safe.includes("UNAVAILABLE") || safe.includes("high demand")) {
+    return {
+      status: 503,
+      message: "Gemini is temporarily experiencing high demand. Please wait a few moments and try again.",
+    };
+  }
+
+  // 400: Bad Request / Invalid Argument
+  if (safe.includes("400") || safe.includes("INVALID_ARGUMENT")) {
+    return {
+      status: 400,
+      message: nestedMsg || "Invalid request parameters sent to Gemini. Please try again.",
+    };
+  }
+
+  // 404: Model Not Found
+  if (isModelUnavailableError(err)) {
+    return {
+      status: 404,
+      message: nestedMsg || "The requested Gemini model is currently not available for this API key.",
+    };
+  }
+
   return {
     status: 500,
-    message: raw || "Failed to reach Gemini. Please try again.",
+    message: nestedMsg || safe || "An internal error occurred while communicating with Gemini.",
   };
 }
 
@@ -275,9 +390,236 @@ const compareSchema = {
   required: ["summary", "differences"],
 };
 
+const mealSchema = {
+  type: Type.OBJECT,
+  properties: {
+    dishName: {
+      type: Type.STRING,
+      description: "Identified name of the dish or meal in the requested language.",
+    },
+    cookingStyle: {
+      type: Type.STRING,
+      description: "Culinary style or preparation method (e.g., Pan-fried, Steamed, Deep-fried, Slow-cooked, Stewed, Curried, Salad/Raw).",
+    },
+    servingSizeDescription: {
+      type: Type.STRING,
+      description: "Visual estimated portion basis (e.g., 1 medium plate ~300g, 1 bowl with 2 rotis).",
+    },
+    nutrition: {
+      type: Type.OBJECT,
+      properties: {
+        calories: {
+          type: Type.OBJECT,
+          properties: {
+            min: { type: Type.INTEGER },
+            max: { type: Type.INTEGER },
+            average: { type: Type.INTEGER },
+          },
+          required: ["min", "max", "average"],
+        },
+        proteinGrams: {
+          type: Type.OBJECT,
+          properties: {
+            min: { type: Type.NUMBER },
+            max: { type: Type.NUMBER },
+            average: { type: Type.NUMBER },
+          },
+          required: ["min", "max", "average"],
+        },
+        carbsGrams: {
+          type: Type.OBJECT,
+          properties: {
+            min: { type: Type.NUMBER },
+            max: { type: Type.NUMBER },
+            average: { type: Type.NUMBER },
+          },
+          required: ["min", "max", "average"],
+        },
+        fatGrams: {
+          type: Type.OBJECT,
+          properties: {
+            min: { type: Type.NUMBER },
+            max: { type: Type.NUMBER },
+            average: { type: Type.NUMBER },
+          },
+          required: ["min", "max", "average"],
+        },
+        fiberGrams: {
+          type: Type.OBJECT,
+          properties: {
+            min: { type: Type.NUMBER },
+            max: { type: Type.NUMBER },
+            average: { type: Type.NUMBER },
+          },
+          required: ["min", "max", "average"],
+        },
+      },
+      required: ["calories", "proteinGrams", "carbsGrams", "fatGrams"],
+    },
+    visibleIngredients: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: "List of ingredients visually identified in the photo.",
+    },
+    hiddenIngredientsAssumptions: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: "Key culinary assumptions regarding hidden oils/ghee, butter, sugars, sodium, or sauces.",
+    },
+    dietarySuitability: {
+      type: Type.OBJECT,
+      properties: {
+        isVegetarian: { type: Type.BOOLEAN },
+        isVegan: { type: Type.BOOLEAN },
+        isGlutenFree: { type: Type.BOOLEAN },
+        isDairyFree: { type: Type.BOOLEAN },
+      },
+      required: ["isVegetarian", "isVegan", "isGlutenFree", "isDairyFree"],
+    },
+    healthScore: {
+      type: Type.INTEGER,
+      description: "Wholesome balance rating from 1 to 10.",
+    },
+    healthHighlights: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: "2 to 4 positive nutritional characteristics of this meal.",
+    },
+    watchOuts: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: "Nutritional cautions (e.g. high sodium, heavy cooking oil, refined carbs).",
+    },
+    uncertaintyDisclaimer: {
+      type: Type.STRING,
+      description: "Clear, transparent statement stating these values are visual estimates, not clinical measurements.",
+    },
+  },
+  required: [
+    "dishName",
+    "cookingStyle",
+    "servingSizeDescription",
+    "nutrition",
+    "visibleIngredients",
+    "hiddenIngredientsAssumptions",
+    "dietarySuitability",
+    "healthScore",
+    "healthHighlights",
+    "uncertaintyDisclaimer",
+  ],
+};
+
+const dietPlanSchema = {
+  type: Type.OBJECT,
+  properties: {
+    planTitle: { type: Type.STRING, description: "Personalized title for this 7-day meal plan." },
+    overview: { type: Type.STRING, description: "2 to 3 sentences explaining the dietary strategy in simple language." },
+    dailyTargetSummary: {
+      type: Type.OBJECT,
+      properties: {
+        targetCalories: { type: Type.INTEGER },
+        proteinGrams: { type: Type.INTEGER },
+        carbsGrams: { type: Type.INTEGER },
+        fatGrams: { type: Type.INTEGER },
+      },
+      required: ["targetCalories", "proteinGrams", "carbsGrams", "fatGrams"],
+    },
+    days: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          dayNumber: { type: Type.INTEGER },
+          dayName: { type: Type.STRING },
+          dailyTip: { type: Type.STRING },
+          meals: {
+            type: Type.OBJECT,
+            properties: {
+              breakfast: {
+                type: Type.OBJECT,
+                properties: {
+                  dish: { type: Type.STRING },
+                  portion: { type: Type.STRING },
+                  estimatedCalories: { type: Type.INTEGER },
+                  proteinGrams: { type: Type.NUMBER },
+                  alternative: { type: Type.STRING },
+                },
+                required: ["dish", "portion", "estimatedCalories", "alternative"],
+              },
+              lunch: {
+                type: Type.OBJECT,
+                properties: {
+                  dish: { type: Type.STRING },
+                  portion: { type: Type.STRING },
+                  estimatedCalories: { type: Type.INTEGER },
+                  proteinGrams: { type: Type.NUMBER },
+                  alternative: { type: Type.STRING },
+                },
+                required: ["dish", "portion", "estimatedCalories", "alternative"],
+              },
+              snacks: {
+                type: Type.OBJECT,
+                properties: {
+                  dish: { type: Type.STRING },
+                  portion: { type: Type.STRING },
+                  estimatedCalories: { type: Type.INTEGER },
+                  proteinGrams: { type: Type.NUMBER },
+                  alternative: { type: Type.STRING },
+                },
+                required: ["dish", "portion", "estimatedCalories", "alternative"],
+              },
+              dinner: {
+                type: Type.OBJECT,
+                properties: {
+                  dish: { type: Type.STRING },
+                  portion: { type: Type.STRING },
+                  estimatedCalories: { type: Type.INTEGER },
+                  proteinGrams: { type: Type.NUMBER },
+                  alternative: { type: Type.STRING },
+                },
+                required: ["dish", "portion", "estimatedCalories", "alternative"],
+              },
+            },
+            required: ["breakfast", "lunch", "snacks", "dinner"],
+          },
+        },
+        required: ["dayNumber", "dayName", "meals"],
+      },
+    },
+    groceryList: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          category: { type: Type.STRING },
+          items: { type: Type.ARRAY, items: { type: Type.STRING } },
+        },
+        required: ["category", "items"],
+      },
+    },
+    generalGuidelines: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    medicalDisclaimer: {
+      type: Type.STRING,
+      description: "Explicit disclaimer stating this is general lifestyle guidance, not clinical or medical advice.",
+    },
+  },
+  required: [
+    "planTitle",
+    "overview",
+    "dailyTargetSummary",
+    "days",
+    "groceryList",
+    "generalGuidelines",
+    "medicalDisclaimer",
+  ],
+};
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: "15mb" }));
+  app.use(express.json({ limit: "25mb" }));
 
   app.post("/api/analyze-label", async (req: Request, res: Response) => {
     try {
@@ -346,7 +688,7 @@ async function startServer() {
         return;
       }
 
-      const parsed = JSON.parse(rawText);
+      const parsed = parseGeminiJson(rawText);
       res.json(parsed);
     } catch (err) {
       console.error("[/api/analyze-label] Error:", err);
@@ -410,10 +752,171 @@ async function startServer() {
         return;
       }
 
-      const parsed = JSON.parse(rawText);
+      const parsed = parseGeminiJson(rawText);
       res.json(parsed);
     } catch (err) {
       console.error("[/api/compare-products] Error:", err);
+      const { status, message } = getFriendlyError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post("/api/analyze-meal", async (req: Request, res: Response) => {
+    try {
+      const {
+        imageBase64,
+        mimeType = "image/jpeg",
+        language = "en",
+        avoidList = [],
+        notes = "",
+      } = req.body ?? {};
+
+      if (!imageBase64 || typeof imageBase64 !== "string") {
+        res.status(400).json({ error: "Missing meal photo data." });
+        return;
+      }
+
+      const ai = getGenAIClient();
+      const targetLang = LANGUAGE_LABELS[language] ?? "English";
+      const avoidItems = Array.isArray(avoidList)
+        ? avoidList.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        : [];
+      const userNotes = typeof notes === "string" ? notes.trim() : "";
+
+      const prompt = [
+        "You are LabelLens AI Meal Checker, an empathetic, evidence-based nutrition expert and culinary analyst.",
+        `Write all interpretations, dishName, cookingStyle, servingSizeDescription, healthHighlights, watchOuts, and uncertaintyDisclaimer in ${targetLang}.`,
+        "",
+        "STRICT GUIDELINES FOR MEAL ANALYSIS:",
+        "1. Identify the likely dish name and culinary preparation/cooking style.",
+        "2. Visibly inspect the meal image and list all identifiable ingredients (vegetables, proteins, grains, garnishes).",
+        "3. Provide realistic estimated ranges for calories and macronutrients (calories, protein, carbohydrates, fats, and dietary fiber). Always provide min, max, and a realistic average.",
+        "4. EXPLICITLY explain cooking assumptions in 'hiddenIngredientsAssumptions' — specifically estimating hidden cooking oils/ghee, butter, refined flour/thickener, salt/sodium, and cream/sugars.",
+        "5. Evaluate dietary suitability: isVegetarian, isVegan, isGlutenFree, isDairyFree.",
+        "6. Provide a wholesome Health Score from 1 to 10 (1 = heavily processed/deep-fried, 10 = exceptionally balanced whole foods).",
+        "7. Include 2-4 health highlights and realistic watch-outs (e.g. saturated fat, sodium, blood sugar impact).",
+        "8. In 'uncertaintyDisclaimer', explicitly state that nutritional values are AI visual estimates based on typical preparation methods and portion sizes, and are not clinical or laboratory measurements.",
+        "9. Never diagnose medical conditions or prescribe clinical treatments.",
+        "",
+        avoidItems.length > 0 ? `User avoids / allergens to cross-check: ${avoidItems.join(", ")}` : "",
+        userNotes ? `User context/notes about this meal: ${userNotes}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const response = await callWithFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: typeof mimeType === "string" ? mimeType : "image/jpeg",
+                  data: imageBase64,
+                },
+              },
+              { text: prompt },
+            ],
+          },
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: mealSchema,
+          },
+        })
+      );
+
+      const rawText = (response.text ?? "").trim();
+      if (!rawText) {
+        res.status(502).json({ error: "Gemini returned an empty meal analysis. Please try again." });
+        return;
+      }
+
+      const parsed = parseGeminiJson(rawText);
+      res.json(parsed);
+    } catch (err) {
+      console.error("[/api/analyze-meal] Error:", err);
+      const { status, message } = getFriendlyError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post("/api/generate-diet-plan", async (req: Request, res: Response) => {
+    try {
+      const {
+        goal = "balanced_eating",
+        age = 28,
+        activityLevel = "moderate",
+        dietType = "vegetarian",
+        allergies = [],
+        avoidList = [],
+        budget = "moderate",
+        regionalPreference = "pan_indian",
+        targetCalories,
+        notes = "",
+        language = "en",
+      } = req.body ?? {};
+
+      const ai = getGenAIClient();
+      const targetLang = LANGUAGE_LABELS[language] ?? "English";
+      const allergenItems = Array.isArray(allergies)
+        ? allergies.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        : [];
+      const avoidItems = Array.isArray(avoidList)
+        ? avoidList.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        : [];
+      const userNotes = typeof notes === "string" ? notes.trim() : "";
+
+      const prompt = [
+        "You are LabelLens AI Diet Planner, an evidence-based nutritionist crafting a personalized, general-purpose 7-day meal plan.",
+        `Write the entire plan response in ${targetLang}.`,
+        "",
+        "USER PROFILE & CONSTRAINTS:",
+        `- Primary Goal: ${goal}`,
+        `- Age: ${age}`,
+        `- Activity Level: ${activityLevel}`,
+        `- Diet Preference: ${dietType}`,
+        `- Regional/Culinary Focus: ${regionalPreference} (e.g. if Bengali: incorporate authentic staples like dal, bhaat, shukto, macher jhol, poshto, charchari, etc. tailored to diet preference; if North/South Indian: incorporate relevant regional favorites).`,
+        `- Budget Tier: ${budget}`,
+        targetCalories ? `- Target Daily Calories: ~${targetCalories} kcal` : "- Target Daily Calories: Compute a healthy, realistic calorie target for their goal and activity level.",
+        allergenItems.length > 0 ? `- STRICT ALLERGIES (MUST EXCLUDE): ${allergenItems.join(", ")}` : "- Allergies: None",
+        avoidItems.length > 0 ? `- User Avoid List (MUST EXCLUDE): ${avoidItems.join(", ")}` : "- Avoid List: None",
+        userNotes ? `- Additional Notes / Preferences: ${userNotes}` : "",
+        "",
+        "REQUIREMENTS:",
+        "1. Create a complete, realistic 7-day schedule (Day 1 through Day 7).",
+        "2. For each day, include distinct breakfast, lunch, afternoon snacks, and dinner.",
+        "3. For every single meal, provide:",
+        "   - Dish name",
+        "   - Practical portion suggestion (e.g., '2 rotis + 1 katori dal + 1 cup sabzi')",
+        "   - Approximate calories and protein",
+        "   - A healthy, accessible 'alternative' meal suggestion so the user has flexibility",
+        "4. Provide daily tip for lifestyle, hydration, or mindful eating.",
+        "5. Compile an organized, practical weekly grocery list categorized by produce, grains, proteins, dairy/pantry.",
+        "6. Provide general healthy eating guidelines.",
+        "7. MEDICAL DISCLAIMER: Include a clear medical disclaimer in 'medicalDisclaimer' stating this plan is for general educational and lifestyle purposes only and is not medical nutrition therapy or clinical advice.",
+      ].join("\n");
+
+      const response = await callWithFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: dietPlanSchema,
+          },
+        })
+      );
+
+      const rawText = (response.text ?? "").trim();
+      if (!rawText) {
+        res.status(502).json({ error: "Gemini returned an empty diet plan. Please try again." });
+        return;
+      }
+
+      const parsed = parseGeminiJson(rawText);
+      res.json(parsed);
+    } catch (err) {
+      console.error("[/api/generate-diet-plan] Error:", err);
       const { status, message } = getFriendlyError(err);
       res.status(status).json({ error: message });
     }
