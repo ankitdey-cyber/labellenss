@@ -26,6 +26,13 @@ dotenv.config();
 import express from "express";
 import type { Request, Response } from "express";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import {
+  DiabetesInputError,
+  DiabetesPlanValidationError,
+  sanitizeDiabetesInput,
+  validateDiabetesPlan,
+} from "./src/utils/diabetesPlan.ts";
+import type { DiabetesPlannerInput } from "./src/types.ts";
 
 const CANDIDATE_MODELS = [
   process.env.GEMINI_MODEL,
@@ -617,6 +624,151 @@ const dietPlanSchema = {
   ],
 };
 
+// ---------------------------------------------------------------------------
+// Diabetes-Friendly Meal Planner
+// ---------------------------------------------------------------------------
+
+// Kept deliberately small: Gemini rejects schemas with too many constraint states.
+// Field guidance lives in the prompt instead of schema descriptions.
+const diabetesMealSchema = {
+  type: Type.OBJECT,
+  properties: {
+    dish: { type: Type.STRING },
+    servingSize: { type: Type.STRING },
+    carbsGrams: { type: Type.NUMBER },
+    calories: { type: Type.NUMBER },
+    proteinGrams: { type: Type.NUMBER },
+    fatGrams: { type: Type.NUMBER },
+    fibreGrams: { type: Type.NUMBER },
+    addedSugarGrams: { type: Type.NUMBER },
+    addedSugarNote: { type: Type.STRING },
+    healthierAlternative: { type: Type.STRING },
+    portionTip: { type: Type.STRING },
+  },
+  required: [
+    "dish",
+    "servingSize",
+    "carbsGrams",
+    "calories",
+    "proteinGrams",
+    "fatGrams",
+    "fibreGrams",
+    "addedSugarGrams",
+    "addedSugarNote",
+    "healthierAlternative",
+    "portionTip",
+  ],
+};
+
+const diabetesPlanSchema = {
+  type: Type.OBJECT,
+  properties: {
+    planTitle: { type: Type.STRING },
+    overview: { type: Type.STRING },
+    days: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          dayNumber: { type: Type.INTEGER },
+          dayName: { type: Type.STRING },
+          dailyTip: { type: Type.STRING },
+          meals: {
+            type: Type.OBJECT,
+            properties: {
+              breakfast: diabetesMealSchema,
+              lunch: diabetesMealSchema,
+              eveningSnack: diabetesMealSchema,
+              dinner: diabetesMealSchema,
+            },
+            required: ["breakfast", "lunch", "eveningSnack", "dinner"],
+          },
+        },
+        required: ["dayNumber", "dayName", "dailyTip", "meals"],
+      },
+    },
+    generalGuidelines: { type: Type.ARRAY, items: { type: Type.STRING } },
+  },
+  required: ["planTitle", "overview", "days", "generalGuidelines"],
+};
+
+const DIABETES_TYPE_LABELS: Record<DiabetesPlannerInput["diabetesType"], string> = {
+  type1: "Type 1 diabetes",
+  type2: "Type 2 diabetes",
+  gestational: "Gestational diabetes (currently pregnant)",
+  unspecified: "Diabetes (type not specified)",
+};
+
+const DIABETES_REGION_HINTS: Record<DiabetesPlannerInput["regionalPreference"], string> = {
+  bengali:
+    "Bengali: e.g. measured portions of rice or roti, masoor/moong dal, shukto, lau/lauki, potol, shaak, chhanar dalna, and (if non-vegetarian) rui/katla/pabda macher jhol and eggs.",
+  north_indian:
+    "North Indian: e.g. multigrain or whole-wheat roti, dal, rajma/chana in measured portions, sabzi, raita, paneer, besan chilla, and (if non-vegetarian) eggs and chicken curry.",
+  south_indian:
+    "South Indian: e.g. idli/dosa in measured portions, millet or ragi dishes, sambar, rasam, poriyal, avial, kootu, and (if non-vegetarian) fish curry and eggs.",
+  pan_indian: "Pan-Indian: a mix of familiar dishes from several Indian regions.",
+};
+
+function buildDiabetesPrompt(input: DiabetesPlannerInput): string {
+  const lang = LANGUAGE_LABELS[input.language] ?? "English";
+  const exclusions = Array.from(new Set([...input.allergies, ...input.avoidList]));
+  const targets = input.carbTargets;
+  const perMealLines = targets?.perMeal
+    ? Object.entries(targets.perMeal).map(([slot, g]) => `  - ${slot}: about ${g} g carbohydrate`)
+    : [];
+
+  return [
+    "You are the LabelLens diabetes-friendly meal planner. You write general, educational meal ideas for adults and families in India.",
+    "You are NOT a doctor and this is NOT medical treatment.",
+    `Write every text field (dish names, serving sizes, notes, tips, guidelines, titles) in ${lang}. Keep JSON keys in English.`,
+    "",
+    "PERSON:",
+    `- Condition (self-reported): ${DIABETES_TYPE_LABELS[input.diabetesType]}`,
+    `- Age: ${input.age}`,
+    `- Activity level: ${input.activityLevel}`,
+    `- Diet: ${input.dietType === "vegetarian" ? "Vegetarian (no meat, fish or eggs)" : "Non-vegetarian (fish, eggs and meat allowed)"}`,
+    `- Regional preference: ${DIABETES_REGION_HINTS[input.regionalPreference]}`,
+    `- Daily food budget: about ₹${input.dailyBudgetInr} per person per day. Choose ingredients that fit this budget.`,
+    exclusions.length > 0
+      ? `- MUST EXCLUDE (allergies or avoided ingredients), including dishes containing them: ${exclusions.join(", ")}`
+      : "- Allergies / avoided ingredients: none given",
+    "",
+    "CARBOHYDRATE TARGETS:",
+    targets
+      ? [
+          "The person entered targets prescribed by their own doctor or dietitian. Respect them exactly as given; do not change them.",
+          targets.dailyGrams !== undefined
+            ? `- Daily: about ${targets.dailyGrams} g carbohydrate. Keep each day's total estimated carbohydrate within ±10% of this.`
+            : "- No daily total was given.",
+          ...perMealLines,
+          perMealLines.length > 0 ? "Keep each listed meal's estimated carbohydrate close to its target." : "",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : "None were provided. Do NOT invent or state a carbohydrate target or a recommended carbohydrate intake for this person. People with diabetes do not all need the same carbohydrate intake. Just plan balanced, moderate, consistent portions and report your estimates.",
+    "",
+    "PLAN REQUIREMENTS:",
+    "1. Exactly 7 days. Each day has breakfast, lunch, eveningSnack and dinner.",
+    "2. Prioritise balanced plates: plenty of non-starchy vegetables, fibre-rich foods, whole grains and millets, pulses and dal, and suitable protein (dal, paneer, curd, eggs, fish, chicken as allowed by the diet).",
+    "3. Use familiar Indian foods such as dal, roti, measured portions of rice, vegetables, fish and eggs, appropriate to the region. Vary meals across the week.",
+    "4. servingSize: realistic household measures with approximate grams or ml, e.g. '2 medium rotis (~60 g) + 1 katori dal (150 ml)'.",
+    "5. For every meal estimate carbsGrams, calories, proteinGrams, fatGrams and fibreGrams for the stated serving, using standard Indian food composition values. Be realistic; do not understate carbohydrates.",
+    "6. addedSugarGrams: estimated added (not naturally occurring) sugar in grams; 0 if none is added; -1 only if it truly cannot be estimated. addedSugarNote: a short note such as 'No added sugar'.",
+    "7. healthierAlternative: a healthier swap or variation. portionTip: a practical portion suggestion. overview: 2-3 sentences on the plan's approach, with no health claims.",
+    "8. Avoid sugary drinks, sweets and refined-flour snacks; if a traditional item is included, keep the portion small and say so.",
+    input.diabetesType === "gestational"
+      ? "9. The person is pregnant: use pregnancy-safe foods only (no raw or undercooked fish, meat or eggs, no unpasteurised dairy, no alcohol, limit high-mercury fish) and do not suggest calorie restriction or weight loss."
+      : "9. Do not suggest fasting, skipping meals or extreme restriction.",
+    "",
+    "STRICT SAFETY RULES (any violation makes the response unusable):",
+    "- Never mention insulin, medicines, tablets, doses or any change to treatment.",
+    "- Never claim or imply that a food or meal controls, lowers, reduces, stabilises, regulates, prevents spikes in, reverses or cures blood sugar, blood glucose, HbA1c or diabetes. Describe foods only by their nutritional content (e.g. 'high in fibre', 'whole grain').",
+    "- Never describe the plan as medical treatment or a substitute for medical advice.",
+    "- All numbers are estimates; do not present them as exact.",
+    "- generalGuidelines: 4-6 practical, general eating habits (meal timing consistency, hydration, reading labels, cooking methods). No medical instructions.",
+  ].join("\n");
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "25mb" }));
@@ -691,7 +843,7 @@ async function startServer() {
       const parsed = parseGeminiJson(rawText);
       res.json(parsed);
     } catch (err) {
-      console.error("[/api/analyze-label] Error:", err);
+      console.error("[/api/analyze-label] Error:", redactApiKey(err instanceof Error ? err.stack ?? err.message : String(err)));
       const { status, message } = getFriendlyError(err);
       res.status(status).json({ error: message });
     }
@@ -755,7 +907,7 @@ async function startServer() {
       const parsed = parseGeminiJson(rawText);
       res.json(parsed);
     } catch (err) {
-      console.error("[/api/compare-products] Error:", err);
+      console.error("[/api/compare-products] Error:", redactApiKey(err instanceof Error ? err.stack ?? err.message : String(err)));
       const { status, message } = getFriendlyError(err);
       res.status(status).json({ error: message });
     }
@@ -834,7 +986,7 @@ async function startServer() {
       const parsed = parseGeminiJson(rawText);
       res.json(parsed);
     } catch (err) {
-      console.error("[/api/analyze-meal] Error:", err);
+      console.error("[/api/analyze-meal] Error:", redactApiKey(err instanceof Error ? err.stack ?? err.message : String(err)));
       const { status, message } = getFriendlyError(err);
       res.status(status).json({ error: message });
     }
@@ -916,13 +1068,76 @@ async function startServer() {
       const parsed = parseGeminiJson(rawText);
       res.json(parsed);
     } catch (err) {
-      console.error("[/api/generate-diet-plan] Error:", err);
+      console.error("[/api/generate-diet-plan] Error:", redactApiKey(err instanceof Error ? err.stack ?? err.message : String(err)));
       const { status, message } = getFriendlyError(err);
       res.status(status).json({ error: message });
     }
   });
 
-  const isProd = process.env.NODE_ENV === "production";
+  app.post("/api/generate-diabetes-plan", async (req: Request, res: Response) => {
+    let input: DiabetesPlannerInput;
+    try {
+      input = sanitizeDiabetesInput(req.body);
+    } catch (err) {
+      const message = err instanceof DiabetesInputError ? err.message : "Invalid request.";
+      res.status(400).json({ error: message, code: "invalid_input" });
+      return;
+    }
+
+    try {
+      const ai = getGenAIClient();
+      const prompt = buildDiabetesPrompt(input);
+
+      // One retry if Gemini returns JSON that fails validation or the safety filter.
+      const MAX_ATTEMPTS = 2;
+      let lastValidationError: unknown = null;
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        const response = await callWithFallback((model) =>
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: diabetesPlanSchema,
+              temperature: 0.4,
+            },
+          })
+        );
+
+        const rawText = (response.text ?? "").trim();
+        if (!rawText) {
+          lastValidationError = new DiabetesPlanValidationError("Gemini returned an empty plan.");
+          continue;
+        }
+        try {
+          const plan = validateDiabetesPlan(parseGeminiJson(rawText), input);
+          res.json(plan);
+          return;
+        } catch (err) {
+          lastValidationError = err;
+          console.warn(
+            `[/api/generate-diabetes-plan] Attempt ${attempt} failed validation:`,
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+      }
+
+      res.status(502).json({
+        error: "The AI returned an incomplete or unsafe plan. Please try again.",
+        code: "invalid_ai_response",
+        detail: lastValidationError instanceof Error ? lastValidationError.message : undefined,
+      });
+    } catch (err) {
+      console.error(
+        "[/api/generate-diabetes-plan] Error:",
+        redactApiKey(err instanceof Error ? err.stack ?? err.message : String(err))
+      );
+      const { status, message } = getFriendlyError(err);
+      res.status(status).json({ error: message, code: "ai_error" });
+    }
+  });
+
+  const isProd = process.env.NODE_ENV === "production" || process.argv.includes("--prod");
   const distDir = path.resolve(__dirname, "dist");
 
   if (isProd && fs.existsSync(distDir)) {
@@ -946,6 +1161,6 @@ async function startServer() {
 }
 
 startServer().catch((err) => {
-  console.error("Failed to start server:", err);
+  console.error("Failed to start server:", redactApiKey(err instanceof Error ? err.stack ?? err.message : String(err)));
   process.exit(1);
 });

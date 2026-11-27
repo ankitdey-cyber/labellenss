@@ -1,9 +1,21 @@
-import type { DietPlan, SavedDietPlan, SavedMealScan, SavedScan, UserProfile } from "../types";
+import type {
+  DiabetesPlan,
+  DietPlan,
+  Language,
+  SavedDiabetesPlan,
+  SavedDietPlan,
+  SavedMealScan,
+  SavedScan,
+  UserProfile,
+} from "../types";
+import { isDiabetesPlan } from "./diabetesPlan";
 
 const HISTORY_KEY = "labellens_history_v1";
 const MEAL_HISTORY_KEY = "labellens_meal_history_v1";
 const DIET_PLAN_KEY = "labellens_diet_plan_v1";
 const PROFILE_KEY = "labellens_profile_v1";
+const DIABETES_PLANS_KEY = "labellens_diabetes_plans_v1";
+const MAX_DIABETES_PLANS = 5;
 const MAX_HISTORY_ITEMS = 30;
 const MAX_MEAL_ITEMS = 20;
 
@@ -140,4 +152,66 @@ export function saveDietPlan(plan: DietPlan): SavedDietPlan {
     // Ignore quota errors
   }
   return record;
+}
+
+// ---------------------------------------------------------------------------
+// Diabetes-Friendly Meal Planner history
+// Only the generated plan is stored. Age, diabetes type, allergies and budget
+// entered in the form are never written to storage.
+// ---------------------------------------------------------------------------
+
+export function loadDiabetesPlans(): SavedDiabetesPlan[] {
+  try {
+    const raw = window.localStorage.getItem(DIABETES_PLANS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is SavedDiabetesPlan =>
+          Boolean(item) &&
+          typeof item.id === "string" &&
+          typeof item.createdAt === "string" &&
+          isDiabetesPlan(item.plan)
+      )
+      .slice(0, MAX_DIABETES_PLANS);
+  } catch {
+    return [];
+  }
+}
+
+function writeDiabetesPlans(plans: SavedDiabetesPlan[]): void {
+  let trimmed = plans.slice(0, MAX_DIABETES_PLANS);
+  while (trimmed.length > 0) {
+    try {
+      window.localStorage.setItem(DIABETES_PLANS_KEY, JSON.stringify(trimmed));
+      return;
+    } catch {
+      // Drop the oldest plan if localStorage quota is tight
+      trimmed = trimmed.slice(0, trimmed.length - 1);
+    }
+  }
+  try {
+    window.localStorage.removeItem(DIABETES_PLANS_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function saveDiabetesPlan(plan: DiabetesPlan, language: Language): SavedDiabetesPlan[] {
+  const record: SavedDiabetesPlan = {
+    id: `dplan_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: new Date().toISOString(),
+    language,
+    plan,
+  };
+  const next = [record, ...loadDiabetesPlans()].slice(0, MAX_DIABETES_PLANS);
+  writeDiabetesPlans(next);
+  return next;
+}
+
+export function deleteDiabetesPlan(id: string): SavedDiabetesPlan[] {
+  const next = loadDiabetesPlans().filter((p) => p.id !== id);
+  writeDiabetesPlans(next);
+  return next;
 }

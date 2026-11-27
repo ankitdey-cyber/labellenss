@@ -9,3 +9,6 @@ coverage/
 .env
 .env.*
 !.env.example
+
+# Local debug scripts (contain personal file paths)
+inspect-images.mjs

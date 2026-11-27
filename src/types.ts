@@ -119,6 +119,107 @@ export interface SavedDietPlan {
   plan: DietPlan;
 }
 
+// ---------------------------------------------------------------------------
+// Diabetes-Friendly Meal Planner
+// ---------------------------------------------------------------------------
+
+export type DiabetesType = "type1" | "type2" | "gestational" | "unspecified";
+export type DiabetesDietType = "vegetarian" | "non_vegetarian";
+export type DiabetesRegion = "bengali" | "north_indian" | "south_indian" | "pan_indian";
+export type DiabetesActivityLevel = "sedentary" | "light" | "moderate" | "active";
+export type DiabetesMealSlot = "breakfast" | "lunch" | "eveningSnack" | "dinner";
+
+export const DIABETES_MEAL_SLOTS: DiabetesMealSlot[] = [
+  "breakfast",
+  "lunch",
+  "eveningSnack",
+  "dinner",
+];
+
+/** Carbohydrate targets given by the user's own doctor or dietitian. Never invented by the app. */
+export interface DiabetesCarbTargets {
+  dailyGrams?: number;
+  perMeal?: Partial<Record<DiabetesMealSlot, number>>;
+}
+
+export interface DiabetesPlannerInput {
+  diabetesType: DiabetesType;
+  age: number;
+  activityLevel: DiabetesActivityLevel;
+  dietType: DiabetesDietType;
+  allergies: string[];
+  avoidList: string[];
+  regionalPreference: DiabetesRegion;
+  dailyBudgetInr: number;
+  carbTargets?: DiabetesCarbTargets;
+  language: Language;
+}
+
+export interface DiabetesMeal {
+  dish: string;
+  servingSize: string;
+  carbsGrams: number;
+  calories: number;
+  proteinGrams: number;
+  fatGrams: number;
+  fibreGrams: number;
+  /** null when added sugar cannot be estimated */
+  addedSugarGrams: number | null;
+  addedSugarNote: string;
+  healthierAlternative: string;
+  portionTip: string;
+}
+
+export interface DiabetesDayTotals {
+  carbsGrams: number;
+  calories: number;
+  proteinGrams: number;
+  fatGrams: number;
+  fibreGrams: number;
+  /** null if any meal's added sugar was unknown */
+  addedSugarGrams: number | null;
+}
+
+export interface DiabetesDay {
+  dayNumber: number;
+  dayName: string;
+  dailyTip: string;
+  meals: Record<DiabetesMealSlot, DiabetesMeal>;
+  /** Computed on the server by summing the meals, not taken from the model. */
+  totals: DiabetesDayTotals;
+}
+
+export interface DiabetesCarbTargetCheck {
+  dailyTargetGrams: number | null;
+  perMealTargets: Partial<Record<DiabetesMealSlot, number>>;
+  tolerancePercent: number;
+  /** Days whose estimated total is within tolerance of the daily target (null if no daily target) */
+  daysWithinDailyTarget: number | null;
+}
+
+export interface DiabetesPlan {
+  planTitle: string;
+  overview: string;
+  days: DiabetesDay[];
+  generalGuidelines: string[];
+  /** Only present when the user entered a clinician-provided target */
+  carbTargetCheck: DiabetesCarbTargetCheck | null;
+  /** True for Type 1, gestational diabetes, or users under 18 */
+  supervisionAdvised: boolean;
+  /** Kind of supervision banner to show; the diabetes type itself is not stored */
+  supervisionReason: "type1" | "gestational" | "minor" | null;
+  /** Number of AI-written sentences removed by the server's safety filter */
+  removedUnsafeItems: number;
+}
+
+/** Saved locally. Deliberately excludes age, diabetes type, allergies and budget. */
+export interface SavedDiabetesPlan {
+  id: string;
+  createdAt: string;
+  language: Language;
+  plan: DiabetesPlan;
+}
+
 export interface NutritionItem {
   name: string;
   amount: string;
